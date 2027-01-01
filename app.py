@@ -24,9 +24,14 @@ limiter = Limiter(get_remote_address, app=app, default_limits=[])
 if DATABASE_URL:
     import psycopg
     from psycopg.rows import dict_row
+    class PgCompat:
+        def __init__(self, conn): self.conn = conn
+        def __enter__(self): self.conn.__enter__(); return self
+        def __exit__(self, *args): return self.conn.__exit__(*args)
+        def execute(self, sql, params=()): return self.conn.execute(sql.replace("?", "%s"), params)
     def db():
         url = DATABASE_URL.replace("postgres://", "postgresql://", 1) if DATABASE_URL.startswith("postgres://") else DATABASE_URL
-        return psycopg.connect(url, row_factory=dict_row, connect_timeout=10)
+        return PgCompat(psycopg.connect(url, row_factory=dict_row, connect_timeout=10))
     CREATE = """CREATE TABLE IF NOT EXISTS licenses (
       id BIGSERIAL PRIMARY KEY, key_hash TEXT UNIQUE NOT NULL, key_hint TEXT NOT NULL,
       plan TEXT NOT NULL, created_at TEXT NOT NULL, expires_at TEXT,
@@ -201,13 +206,14 @@ def verify():
 @limiter.limit("5 per minute")
 def api_account_register():
     data=request.get_json(silent=True) or {}
-    username=data.get("username","").strip()
-    email=data.get("email","").strip().lower()
+    username=data.get("username","")
+    email=data.get("email","")
     password=data.get("password","")
-    key=data.get("key","").strip()
-    machine=data.get("machine_id","").strip()
+    key=data.get("key","")
+    machine=data.get("machine_id","")
     if not all(isinstance(v,str) for v in (username,email,password,key,machine)):
         return jsonify(valid=False,error="invalid_fields"),400
+    username, email, key, machine = username.strip(), email.strip().lower(), key.strip(), machine.strip()
     if not (3 <= len(username) <= 32 and len(email) <= 254 and "@" in email and 10 <= len(password) <= 256 and 1 <= len(key) <= 128 and 1 <= len(machine) <= 512):
         return jsonify(valid=False,error="check_username_email_password_key_and_device"),400
     with db() as con:
@@ -230,10 +236,13 @@ def api_account_register():
 @limiter.limit("8 per minute")
 def api_account_login():
     data=request.get_json(silent=True) or {}
-    identity=data.get("identity","").strip()
+    identity=data.get("identity","")
     password=data.get("password","")
-    machine=data.get("machine_id","").strip()
-    if not all(isinstance(v,str) for v in (identity,password,machine)) or not identity or not password or not machine or len(identity)>254 or len(password)>256 or len(machine)>512:
+    machine=data.get("machine_id","")
+    if not all(isinstance(v,str) for v in (identity,password,machine)):
+        return jsonify(valid=False,error="identity_password_and_machine_id_required"),400
+    identity, machine = identity.strip(), machine.strip()
+    if not identity or not password or not machine or len(identity)>254 or len(password)>256 or len(machine)>512:
         return jsonify(valid=False,error="identity_password_and_machine_id_required"),400
     with db() as con:
         user=con.execute("SELECT * FROM app_users WHERE lower(username)=lower(?) OR lower(email)=lower(?)",(identity,identity)).fetchone()
