@@ -19,8 +19,15 @@ A Flask license-management dashboard for legitimate software distribution. This 
 
 Never commit passwords, secret keys, or database URLs. The repository currently may be public; switch it to private in GitHub settings if you do not want the source code public.
 
-## API
-POST `/api/license/verify` with JSON `{"key":"BLK-...","machine_id":"app-generated-device-fingerprint"}`.
-Use an app-specific privacy-preserving identifier; do not collect raw hardware serial numbers.
+## Companion account API
+The BLACKOUTV1 Training Companion uses these server-side endpoints:
+
+- POST `/api/account/register` with `username`, `email`, `password`, `key`, and `machine_id`.
+- POST `/api/account/login` with `identity` (username or email), `password`, and `machine_id`.
+- POST `/api/license/verify` remains available for license-only validation.
+
+Registration creates one account per license, hashes the password, and binds the license to the app-generated installation identifier. Login checks the account, license status, expiry, and registered installation. Use an app-specific privacy-preserving identifier; do not collect raw hardware serial numbers.
+
+The database must be persistent (PostgreSQL recommended on Render). After pushing code, confirm Render has completed its deployment and test `/health` before using account registration. Existing keys created in the owner portal are used for registration.
 
 This is a starter implementation, not a security-audited commercial licensing service. Back up the database and test recovery before accepting payments.
