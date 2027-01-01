@@ -32,6 +32,10 @@ if DATABASE_URL:
       plan TEXT NOT NULL, created_at TEXT NOT NULL, expires_at TEXT,
       machine_hash TEXT, hardware_locked INTEGER NOT NULL DEFAULT 0,
       revoked INTEGER NOT NULL DEFAULT 0)"""
+    CREATE_USERS = """CREATE TABLE IF NOT EXISTS app_users (
+      id BIGSERIAL PRIMARY KEY, license_id BIGINT UNIQUE NOT NULL REFERENCES licenses(id),
+      username TEXT UNIQUE NOT NULL, email TEXT UNIQUE NOT NULL,
+      password_hash TEXT NOT NULL, created_at TEXT NOT NULL)"""
 else:
     DB_PATH = os.environ.get("BLACKOUT_DB", "blackout.sqlite3")
     def db():
@@ -43,10 +47,15 @@ else:
       key_hint TEXT NOT NULL, plan TEXT NOT NULL, created_at TEXT NOT NULL,
       expires_at TEXT, machine_hash TEXT, hardware_locked INTEGER NOT NULL DEFAULT 0,
       revoked INTEGER NOT NULL DEFAULT 0)"""
+    CREATE_USERS = """CREATE TABLE IF NOT EXISTS app_users (
+      id INTEGER PRIMARY KEY AUTOINCREMENT, license_id INTEGER UNIQUE NOT NULL REFERENCES licenses(id),
+      username TEXT UNIQUE NOT NULL, email TEXT UNIQUE NOT NULL,
+      password_hash TEXT NOT NULL, created_at TEXT NOT NULL)"""
 
 def init_db():
     with db() as con:
         con.execute(CREATE)
+        con.execute(CREATE_USERS)
 
 def now():
     return datetime.now(timezone.utc)
@@ -65,7 +74,7 @@ def inject():
 
 @app.before_request
 def csrf_check():
-    if request.method == "POST" and request.endpoint != "verify":
+    if request.method == "POST" and not (request.endpoint or "").startswith("api_"):
         expected = session.get("csrf", "")
         supplied = request.form.get("csrf_token", "")
         if not expected or not supplied or not hmac.compare_digest(expected, supplied):
@@ -186,6 +195,56 @@ def verify():
         if row["hardware_locked"] and not row["machine_hash"]: return jsonify(valid=False,error="hardware_lock_pending_admin")
         if not row["machine_hash"]: con.execute("UPDATE licenses SET machine_hash=?,hardware_locked=1 WHERE id=?",(mh,row["id"]))
     return jsonify(valid=True,plan=row["plan"],expires_at=row["expires_at"])
+
+
+@app.post("/api/account/register")
+@limiter.limit("5 per minute")
+def api_account_register():
+    data=request.get_json(silent=True) or {}
+    username=data.get("username","").strip()
+    email=data.get("email","").strip().lower()
+    password=data.get("password","")
+    key=data.get("key","").strip()
+    machine=data.get("machine_id","").strip()
+    if not all(isinstance(v,str) for v in (username,email,password,key,machine)):
+        return jsonify(valid=False,error="invalid_fields"),400
+    if not (3 <= len(username) <= 32 and len(email) <= 254 and "@" in email and 10 <= len(password) <= 256 and 1 <= len(key) <= 128 and 1 <= len(machine) <= 512):
+        return jsonify(valid=False,error="check_username_email_password_key_and_device"),400
+    with db() as con:
+        lic=con.execute("SELECT * FROM licenses WHERE key_hash=?",(digest(key),)).fetchone()
+        if not lic or lic["revoked"]: return jsonify(valid=False,error="invalid_or_revoked_key"),403
+        if lic["expires_at"] and lic["expires_at"]<=now().isoformat(): return jsonify(valid=False,error="license_expired"),403
+        if lic["machine_hash"] and lic["machine_hash"]!=digest(machine): return jsonify(valid=False,error="license_bound_to_another_pc"),403
+        if lic["hardware_locked"] and not lic["machine_hash"]: return jsonify(valid=False,error="hardware_lock_pending_admin"),403
+        if con.execute("SELECT id FROM app_users WHERE license_id=?",(lic["id"],)).fetchone():
+            return jsonify(valid=False,error="license_already_registered"),409
+        if con.execute("SELECT id FROM app_users WHERE lower(username)=lower(?) OR lower(email)=lower(?)",(username,email)).fetchone():
+            return jsonify(valid=False,error="username_or_email_taken"),409
+        con.execute("INSERT INTO app_users(license_id,username,email,password_hash,created_at) VALUES(?,?,?,?,?)",
+                    (lic["id"],username,email,generate_password_hash(password),now().isoformat()))
+        if not lic["machine_hash"]:
+            con.execute("UPDATE licenses SET machine_hash=?,hardware_locked=1 WHERE id=?",(digest(machine),lic["id"]))
+    return jsonify(valid=True,message="account_created")
+
+@app.post("/api/account/login")
+@limiter.limit("8 per minute")
+def api_account_login():
+    data=request.get_json(silent=True) or {}
+    identity=data.get("identity","").strip()
+    password=data.get("password","")
+    machine=data.get("machine_id","").strip()
+    if not all(isinstance(v,str) for v in (identity,password,machine)) or not identity or not password or not machine or len(identity)>254 or len(password)>256 or len(machine)>512:
+        return jsonify(valid=False,error="identity_password_and_machine_id_required"),400
+    with db() as con:
+        user=con.execute("SELECT * FROM app_users WHERE lower(username)=lower(?) OR lower(email)=lower(?)",(identity,identity)).fetchone()
+        if not user or not check_password_hash(user["password_hash"],password):
+            return jsonify(valid=False,error="invalid_login"),401
+        lic=con.execute("SELECT * FROM licenses WHERE id=?",(user["license_id"],)).fetchone()
+        if not lic or lic["revoked"]: return jsonify(valid=False,error="license_revoked"),403
+        if lic["expires_at"] and lic["expires_at"]<=now().isoformat(): return jsonify(valid=False,error="license_expired"),403
+        if not lic["machine_hash"] or lic["machine_hash"]!=digest(machine):
+            return jsonify(valid=False,error="license_bound_to_another_pc"),403
+    return jsonify(valid=True,username=user["username"],plan=lic["plan"],expires_at=lic["expires_at"])
 
 @app.get("/health")
 def health(): return jsonify(status="ok")
