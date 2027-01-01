@@ -1,0 +1,19 @@
+services:
+  - type: web
+    name: blackout-owner-portal
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: gunicorn app:app
+    healthCheckPath: /health
+    envVars:
+      - key: BLACKOUT_ADMIN_USERNAME
+        value: Xwoodson3
+      - key: BLACKOUT_ADMIN_PASSWORD
+        sync: false
+      - key: BLACKOUT_SECRET_KEY
+        generateValue: true
+      - key: DATABASE_URL
+        sync: false
+      - key: COOKIE_SECURE
+        value: "1"
